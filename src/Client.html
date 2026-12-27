@@ -1,0 +1,973 @@
+<script>
+  (function () {
+    'use strict';
+
+    const state = {
+      user: null,
+      page: 'dashboard',
+      calendarMonth: '',
+      availability: [],
+      searchStartDate: '',
+      searchStartTime: '',
+      searchEndDate: '',
+      searchEndTime: '',
+      message: ''
+    };
+    const pageTitles = {
+      dashboard: 'ダッシュボード',
+      availability: '空き車両検索',
+      reservations: '予約一覧',
+      calendar: '予約カレンダー',
+      vehicles: '車両管理',
+      maintenance: '整備管理',
+      reports: '帳票・設定',
+      users: 'スタッフ管理'
+    };
+
+    function esc(value) {
+      return String(value === null || value === undefined ? '' : value)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    function runApi(name, payload) {
+      return new Promise(function (resolve, reject) {
+        const runner = google.script.run
+          .withSuccessHandler(function (response) {
+            if (response && response.success) {
+              resolve(response.data);
+            } else {
+              const info = response && response.error
+                ? response.error : { message: '処理に失敗しました。' };
+              const error = new Error(info.message || '処理に失敗しました。');
+              error.code = info.code || 'SYSTEM_ERROR';
+              reject(error);
+            }
+          })
+          .withFailureHandler(function (error) {
+            reject(new Error(error && error.message ? error.message : '通信に失敗しました。'));
+          });
+        if (payload === undefined) {
+          runner[name]();
+        } else {
+          runner[name](payload);
+        }
+      });
+    }
+
+    function notify(message, type) {
+      const old = document.querySelector('.toast');
+      if (old) old.remove();
+      const toast = document.createElement('div');
+      toast.className = 'toast' + (type === 'error' ? ' error' : '');
+      toast.textContent = message;
+      document.body.appendChild(toast);
+      window.setTimeout(function () { toast.remove(); }, 4200);
+    }
+
+    function jstDateTimeInput(date) {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit',
+        day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+      }).formatToParts(date).reduce(function (result, part) {
+        result[part.type] = part.value;
+        return result;
+      }, {});
+      return parts.year + '-' + parts.month + '-' + parts.day +
+        'T' + parts.hour + ':' + parts.minute;
+    }
+
+    function dateKeyAfter(value) {
+      const date = new Date(value + 'T00:00:00Z');
+      date.setUTCDate(date.getUTCDate() + 1);
+      return date.toISOString().slice(0, 10);
+    }
+
+    function availabilityLocalDateTime(date, time, isEnd) {
+      const dateKey = isEnd && !time ? dateKeyAfter(date) : date;
+      return dateKey + 'T' + (time || '00:00');
+    }
+
+    function jstIso(value) {
+      const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(value || '');
+      if (!match) throw new Error('日時を入力してください。');
+      return new Date(Date.UTC(
+        Number(match[1]), Number(match[2]) - 1, Number(match[3]),
+        Number(match[4]) - 9, Number(match[5])
+      )).toISOString();
+    }
+
+    function jstDateKey(value) {
+      if (!value) return '';
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit', day: '2-digit'
+      }).formatToParts(new Date(value)).reduce(function (result, part) {
+        result[part.type] = part.value;
+        return result;
+      }, {});
+      return parts.year + '-' + parts.month + '-' + parts.day;
+    }
+
+    function fmtDateTime(value) {
+      if (!value) return '—';
+      return new Intl.DateTimeFormat('ja-JP', {
+        timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit',
+        day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+      }).format(new Date(value));
+    }
+
+    function fmtDate(value) {
+      if (!value) return '—';
+      const text = String(value).slice(0, 10);
+      return text.replace(/-/g, '/');
+    }
+
+    function statusLabel(status) {
+      return ({
+        ACTIVE: '利用可能', STOPPED: '利用停止', MAINTENANCE: '整備中',
+        DELETED: '削除済み', RESERVED: '予約', RENTED: '貸出中',
+        RETURNED: '返却済み', CANCELLED: '取消',
+        SCHEDULED: '予定', IN_PROGRESS: '実施中', COMPLETED: '完了'
+      })[status] || status || '—';
+    }
+
+    function calendarReservationLabel(item) {
+      return statusLabel(item.status) + '：' + (item.customer_name || '名前未登録');
+    }
+
+    function badge(status) {
+      const color = ['ACTIVE', 'RETURNED', 'COMPLETED', 'GOOD'].indexOf(status) !== -1
+        ? 'good'
+        : ['RESERVED', 'SCHEDULED', 'IN_PROGRESS', 'MAINTENANCE'].indexOf(status) !== -1
+          ? 'warn'
+          : ['STOPPED', 'DELETED', 'CANCELLED', 'DAMAGE', 'MAINTENANCE_REQUIRED'].indexOf(status) !== -1
+            ? 'bad' : '';
+      return '<span class="badge ' + color + '">' + esc(statusLabel(status)) + '</span>';
+    }
+
+    function shell() {
+      const user = state.user || {};
+      const nav = [
+        ['dashboard', 'ホーム', true],
+        ['availability', '空き検索', true],
+        ['reservations', '予約一覧', true],
+        ['calendar', 'カレンダー', true],
+        ['vehicles', '車両管理', true],
+        ['maintenance', '整備管理', true],
+        ['reports', '帳票・設定', user.role !== 'REVIEW'],
+        ['users', 'スタッフ管理', user.role === 'ADMIN']
+      ];
+      const mobileNavOptions = nav.filter(function (item) {
+        return item[2];
+      }).map(function (item) {
+        return '<option value="' + item[0] + '"' +
+          (state.page === item[0] ? ' selected' : '') + '>' + esc(item[1]) + '</option>';
+      }).join('');
+      document.getElementById('app').innerHTML =
+        '<div class="shell"><aside class="sidebar"><div class="brand">LVMS' +
+        '<small>Loaner Vehicle Management</small></div><label class="mobile-nav-control">' +
+        '画面を選択<select class="mobile-nav-select" data-page-select>' +
+        mobileNavOptions + '</select></label><nav class="nav-list" aria-label="メイン">' +
+        nav.map(function (item) {
+          return '<button class="nav-button' + (state.page === item[0] ? ' active' : '') +
+            '" data-page="' + item[0] + '"' + (item[2] ? '' : ' hidden') + '>' +
+            esc(item[1]) + '</button>';
+        }).join('') +
+        '</nav></aside><main class="main"><header class="topbar"><h1>' +
+        esc(pageTitles[state.page] || 'LVMS') + '</h1><div class="user-badge">' +
+        esc(user.role === 'REVIEW' ? 'レビュー閲覧者' : (user.name || user.email || '')) +
+        ' ・ ' + esc(user.role === 'REVIEW' ? '閲覧専用' : (user.role || '')) +
+        '</div></header><section class="content">' +
+        (user.role === 'REVIEW'
+          ? '<div class="notice">レビュー用の閲覧専用モードです。テストデータを表示しています。変更操作とPDF出力はできません。</div>'
+          : '') +
+        '<div id="page-content"><div class="page-loading">読み込み中…</div></div></section></main></div>';
+    }
+
+    function heading(title, description, button) {
+      return '<div class="page-heading"><div><h2>' + esc(title) + '</h2><p>' +
+        esc(description || '') + '</p></div>' + (button || '') + '</div>';
+    }
+
+    function stat(label, value, note) {
+      return '<div class="card"><div class="stat-label">' + esc(label) +
+        '</div><div class="stat-number">' + esc(value) + '</div><div class="stat-label">' +
+        esc(note || '') + '</div></div>';
+    }
+
+    function emptyRow(columns, text) {
+      return '<tr><td class="empty" colspan="' + columns + '">' + esc(text) + '</td></tr>';
+    }
+
+    function formField(label, name, value, type, required, extra) {
+      const fieldType = type || 'text';
+      const isTextarea = fieldType === 'textarea';
+      const attrs = extra || '';
+      return '<div class="field"><label for="f-' + esc(name) + '">' + esc(label) +
+        (required ? ' *' : '') + '</label>' +
+        (isTextarea
+          ? '<textarea id="f-' + esc(name) + '" name="' + esc(name) + '"' +
+            (required ? ' required' : '') + ' ' + attrs + '>' + esc(value || '') + '</textarea>'
+          : '<input id="f-' + esc(name) + '" name="' + esc(name) + '" type="' +
+            esc(fieldType) + '" value="' + esc(value || '') + '"' +
+            (required ? ' required' : '') + ' ' + attrs + '>') + '</div>';
+    }
+
+    function modal(title, formHtml) {
+      const old = document.querySelector('.modal-backdrop');
+      if (old) old.remove();
+      const backdrop = document.createElement('div');
+      backdrop.className = 'modal-backdrop';
+      backdrop.innerHTML = '<section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">' +
+        '<div class="page-heading"><h2 id="modal-title">' + esc(title) + '</h2>' +
+        '<button class="button secondary small" type="button" data-action="close-modal" aria-label="閉じる">閉じる</button></div>' +
+        formHtml + '</section>';
+      document.body.appendChild(backdrop);
+      const first = backdrop.querySelector('input,select,textarea,button');
+      if (first) first.focus();
+    }
+
+    async function loadPage() {
+      const target = document.getElementById('page-content');
+      if (!target) return;
+      target.innerHTML = '<div class="page-loading">読み込み中…</div>';
+      try {
+        const renderer = {
+          dashboard: renderDashboard,
+          availability: renderAvailability,
+          reservations: renderReservations,
+          calendar: renderCalendar,
+          vehicles: renderVehicles,
+          maintenance: renderMaintenance,
+          reports: renderReports,
+          users: renderUsers
+        }[state.page];
+        target.innerHTML = await renderer();
+      } catch (error) {
+        target.innerHTML = '<div class="notice error">' + esc(error.message) + '</div>';
+      }
+    }
+
+    async function renderDashboard() {
+      const data = await runApi('apiGetDashboardData');
+      const counts = data.counts || {};
+      const rows = (data.todayReservations || []).map(function (item) {
+        return '<tr><td>' + esc(fmtDateTime(item.scheduled_start)) + '</td><td>' +
+          esc(item.customer_name) + '</td><td>' +
+          esc(item.vehicle ? item.vehicle.plate_number : '—') +
+          '</td><td>' + badge(item.status) + '</td></tr>';
+      }).join('') || emptyRow(4, '本日の予約はありません。');
+      const overdue = (data.overdueRentals || []).map(function (item) {
+        return '<tr><td>' + esc(item.customer_name) + '</td><td>' +
+          esc(fmtDateTime(item.scheduled_end)) + '</td><td>' + badge('RENTED') +
+          '</td><td>' + (state.user.role === 'REVIEW' ? '—' :
+            '<button class="button small" data-action="reservation-return" data-id="' +
+            esc(item.reservation_id) + '">返却登録</button>') + '</td></tr>';
+      }).join('') || emptyRow(4, '遅延中の貸出はありません。');
+      return heading('今日の状況', '貸出・返却と車両の稼働状況を確認できます。') +
+        '<div class="grid stats">' +
+        stat('登録車両', counts.vehicles || 0, '稼働対象') +
+        stat('利用可能状態', counts.availableVehicles || 0, '車両ステータス') +
+        stat('貸出中', counts.rentals || 0, '未返却') +
+        stat('本日の予約', counts.todayReservations || 0, '貸出・返却') +
+        stat('返却遅延', counts.overdueRentals || 0, '要確認') +
+        '</div><div class="grid two"><article class="card"><h3>本日の予約</h3><div class="table-wrap mobile-cards"><table><thead><tr><th>予定</th><th>顧客</th><th>登録番号</th><th>状態</th></tr></thead><tbody>' +
+        rows + '</tbody></table></div></article><article class="card"><h3>返却遅延</h3><div class="table-wrap mobile-cards"><table><thead><tr><th>顧客</th><th>予定返却</th><th>状態</th><th>操作</th></tr></thead><tbody>' +
+        overdue + '</tbody></table></div></article></div>';
+    }
+
+    async function renderAvailability() {
+      const now = new Date();
+      const today = jstDateKey(now.toISOString());
+      const startDate = state.searchStartDate || today;
+      const endDate = state.searchEndDate || startDate;
+      const startTime = state.searchStartTime || '';
+      const endTime = state.searchEndTime || '';
+      const start = availabilityLocalDateTime(startDate, startTime, false);
+      const end = availabilityLocalDateTime(endDate, endTime, true);
+      const results = state.availability;
+      const cards = results.length ? results.map(function (vehicle) {
+        return '<article class="card"><div class="page-heading"><div><h3>' +
+          esc(vehicle.vehicle_name) + '</h3><p>' + esc(vehicle.plate_number) +
+          ' ・ ' + esc(vehicle.vehicle_type || '区分未設定') + '</p></div>' +
+          (vehicle.available ? badge('ACTIVE') : '<span class="badge bad">' +
+            esc(vehicle.unavailable_reason) + '</span>') + '</div>' +
+          (vehicle.available
+            ? (state.user.role === 'REVIEW'
+              ? '<span class="muted">閲覧専用</span>'
+              : '<button class="button small" data-action="new-reservation" data-vehicle="' +
+                esc(vehicle.vehicle_id) + '" data-start="' + esc(start) + '" data-end="' +
+                esc(end) + '">この車両を予約</button>')
+            : '<span class="muted">この期間は選択できません</span>') +
+          '</article>';
+      }).join('') : '<div class="card empty">日時を指定して空き状況を検索してください。</div>';
+      return heading('日付を指定して空き車両を検索', '保存時にもサーバー側で最新の予約・整備状況を再確認します。') +
+        '<form class="card toolbar" data-form="availability">' +
+        '<div class="field"><label for="search-start-date">貸出日</label><input id="search-start-date" name="startDate" type="date" value="' +
+        esc(startDate) + '" required></div><div class="field"><label for="search-start-time">貸出時刻（任意）</label><input id="search-start-time" name="startTime" type="time" value="' +
+        esc(startTime) + '"></div><div class="field"><label for="search-end-date">返却日</label><input id="search-end-date" name="endDate" type="date" value="' +
+        esc(endDate) + '" required></div><div class="field"><label for="search-end-time">返却時刻（任意）</label><input id="search-end-time" name="endTime" type="time" value="' +
+        esc(endTime) + '"></div><div class="field grow"><label for="search-query">車名・登録番号</label><input id="search-query" name="query" type="search" placeholder="任意"></div>' +
+        '<button class="button" type="submit">空き状況を検索</button></form>' +
+        '<p class="muted">時刻を省略した場合は、貸出日の0:00から返却日の翌日0:00までを検索します。</p>' +
+        '<div class="grid two">' + cards + '</div>';
+    }
+
+    async function renderReservations() {
+      const query = state.reservationQuery || '';
+      const status = state.reservationStatus || '';
+      const rows = await runApi('apiListReservations', { query: query, status: status });
+      const body = rows.map(function (item) {
+        const vehicle = item.vehicle || {};
+        let actions = state.user.role === 'REVIEW' ? '—' : '';
+        if (state.user.role !== 'REVIEW' && item.status === 'RESERVED') {
+          actions += '<button class="button secondary small" data-action="reservation-edit" data-id="' +
+            esc(item.reservation_id) + '">編集</button> <button class="button small" data-action="reservation-start" data-id="' +
+            esc(item.reservation_id) + '">貸出</button> <button class="button secondary small" data-action="reservation-cancel" data-id="' +
+            esc(item.reservation_id) + '">取消</button>';
+        } else if (state.user.role !== 'REVIEW' && item.status === 'RENTED') {
+          actions += '<button class="button small" data-action="reservation-return" data-id="' +
+            esc(item.reservation_id) + '">返却</button>';
+        }
+        if (state.user.role !== 'REVIEW') {
+          actions += ' <button class="button secondary small" data-action="reservation-pdf" data-id="' +
+            esc(item.reservation_id) + '">貸出PDF</button>';
+        }
+        return '<tr><td>' + esc(vehicle.plate_number || '—') + '</td><td>' +
+          esc(item.customer_number) + ' / ' + esc(item.customer_name) + '</td><td>' +
+          esc(fmtDateTime(item.scheduled_start)) + '</td><td>' +
+          esc(fmtDateTime(item.scheduled_end)) + '</td><td>' + badge(item.status) +
+          '</td><td class="actions">' + actions + '</td></tr>';
+      }).join('') || emptyRow(6, '該当する予約はありません。');
+      return heading('予約一覧',
+        state.user.role === 'REVIEW'
+          ? '予約・貸出の状態を閲覧できます。'
+          : '予約・貸出の状態を確認し、貸出・返却を記録できます。',
+        state.user.role === 'REVIEW' ? '' :
+          '<button class="button" data-action="new-reservation">予約を登録</button>') +
+        '<form class="card toolbar" data-form="reservation-filter">' +
+        '<div class="field grow"><label for="reservation-query">検索</label><input id="reservation-query" name="query" type="search" value="' +
+        esc(query) + '" placeholder="顧客・登録番号・車名"></div><div class="field"><label for="reservation-status">状態</label><select id="reservation-status" name="status">' +
+        ['','RESERVED','RENTED','RETURNED','CANCELLED'].map(function (value) {
+          return '<option value="' + value + '"' + (status === value ? ' selected' : '') + '>' +
+            (value ? esc(statusLabel(value)) : 'すべて') + '</option>';
+        }).join('') + '</select></div><button class="button secondary" type="submit">絞り込む</button></form>' +
+        '<div class="card table-wrap mobile-cards"><table><thead><tr><th>車両</th><th>顧客</th><th>予定貸出</th><th>予定返却</th><th>状態</th><th>操作</th></tr></thead><tbody>' +
+        body + '</tbody></table></div>';
+    }
+
+    function monthKey(date) {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit'
+      }).formatToParts(date).reduce(function (result, part) {
+        result[part.type] = part.value;
+        return result;
+      }, {});
+      return parts.year + '-' + parts.month;
+    }
+
+    async function renderCalendar() {
+      const mode = state.calendarMode || 'month';
+      state.calendarMode = mode;
+      const anchorKey = state.calendarDate || jstDateKey(new Date().toISOString());
+      const anchor = new Date(anchorKey + 'T00:00:00Z');
+      const month = monthKey(anchor);
+      state.calendarDate = anchorKey;
+      state.calendarMonth = month;
+      let start;
+      let count;
+      let columns;
+      if (mode === 'month') {
+        const first = new Date(month + '-01T00:00:00Z');
+        start = new Date(Date.UTC(
+          first.getUTCFullYear(), first.getUTCMonth(), 1 - first.getUTCDay()
+        ));
+        count = 42;
+        columns = 7;
+      } else if (mode === 'week') {
+        start = new Date(Date.UTC(
+          anchor.getUTCFullYear(), anchor.getUTCMonth(),
+          anchor.getUTCDate() - anchor.getUTCDay()
+        ));
+        count = 7;
+        columns = 7;
+      } else {
+        start = anchor;
+        count = 1;
+        columns = 1;
+      }
+      const end = new Date(start.getTime() + count * 86400000);
+      const startKey = start.toISOString().slice(0, 10);
+      const endKey = end.toISOString().slice(0, 10);
+      const reservations = await runApi('apiListReservations', {
+        startAt: jstIso(startKey + 'T00:00'), endAt: jstIso(endKey + 'T00:00')
+      });
+      const maintenance = await runApi('apiListMaintenance', {
+        startAt: jstIso(startKey + 'T00:00'), endAt: jstIso(endKey + 'T00:00')
+      });
+      const cells = [];
+      const todayKey = jstDateKey(new Date().toISOString());
+      for (let index = 0; index < count; index += 1) {
+        const date = new Date(start.getTime() + index * 86400000);
+        const key = date.toISOString().slice(0, 10);
+        const dayStart = Date.UTC(
+          Number(key.slice(0, 4)), Number(key.slice(5, 7)) - 1,
+          Number(key.slice(8, 10)), -9
+        );
+        const dayEnd = dayStart + 86400000;
+        const events = reservations.filter(function (item) {
+          const usesActualStart = ['RENTED', 'RETURNED'].indexOf(item.status) !== -1 &&
+            item.actual_start;
+          const eventStart = new Date(usesActualStart
+            ? item.actual_start : item.scheduled_start).getTime();
+          const eventEnd = item.status === 'RENTED' && !item.actual_end
+            ? Number.POSITIVE_INFINITY : new Date(item.status === 'RENTED'
+              || item.status === 'RETURNED'
+              ? item.actual_end : item.scheduled_end).getTime();
+          return eventStart < dayEnd && eventEnd > dayStart;
+        }).map(function (item) {
+          const label = calendarReservationLabel(item);
+          return '<button type="button" class="calendar-event" data-action="calendar-reservation" data-id="' +
+            esc(item.reservation_id) + '" title="' + esc(label) + '">' +
+            esc(label) + '</button>';
+        });
+        maintenance.filter(function (item) {
+          return new Date(item.start_at).getTime() < dayEnd &&
+            new Date(item.end_at).getTime() > dayStart;
+        }).forEach(function (item) {
+          events.push('<span class="calendar-event maintenance">' +
+            esc((item.vehicle && item.vehicle.plate_number) || '車両') + ' 整備</span>');
+        });
+        const weekday = new Intl.DateTimeFormat('ja-JP', {
+          weekday: 'short', timeZone: 'UTC'
+        }).format(date);
+        const weekendClass = date.getUTCDay() === 6
+          ? ' saturday'
+          : date.getUTCDay() === 0 ? ' sunday' : '';
+        cells.push('<div class="calendar-cell"><div class="calendar-day' + weekendClass + '">' +
+          esc(Number(key.slice(8, 10)) + '日 (' + weekday + ')') +
+          (key === todayKey ? ' ・ 今日' : '') +
+          '</div>' + events.slice(0, 4).join('') +
+          (events.length > 4 ? '<div class="calendar-day">+' + (events.length - 4) + '件</div>' : '') +
+          '</div>');
+      }
+      const periodTitle = mode === 'month'
+        ? month.replace('-', '年') + '月'
+        : mode === 'week'
+          ? fmtDate(startKey) + ' ～ ' + fmtDate(new Date(end.getTime() - 86400000).toISOString().slice(0, 10))
+          : fmtDate(startKey);
+      return heading('予約カレンダー', '予約・貸出・整備を日・週・月単位で確認できます。') +
+        '<div class="calendar-controls"><button class="button secondary small" data-action="calendar-prev">前へ</button><strong>' +
+        esc(periodTitle) +
+        '</strong><button class="button secondary small" data-action="calendar-next">次へ</button>' +
+        '<button class="button secondary small" data-action="calendar-today">今日</button>' +
+        ['day','week','month'].map(function (view) {
+          return '<button class="button ' + (mode === view ? '' : 'secondary ') +
+            'small" data-action="calendar-mode" data-mode="' + view + '">' +
+            ({ day: '日', week: '週', month: '月' })[view] + '</button>';
+        }).join('') + '</div>' +
+        '<div class="calendar-grid' + (columns === 1 ? ' single-day' : '') + '" role="grid">' +
+        cells.join('') + '</div>';
+    }
+
+    async function showReservationDetails(reservationId) {
+      const reservation = await runApi('apiGetReservation', {
+        reservation_id: reservationId
+      });
+      modal('予約詳細', '<div class="grid two"><div><strong>顧客</strong><p>' +
+        esc(reservation.customer_number) + ' / ' + esc(reservation.customer_name) +
+        '</p></div><div><strong>車両</strong><p>' +
+        esc(reservation.vehicle ? reservation.vehicle.plate_number : '—') +
+        '</p></div><div><strong>予定貸出</strong><p>' +
+        esc(fmtDateTime(reservation.scheduled_start)) + '</p></div><div><strong>予定返却</strong><p>' +
+        esc(fmtDateTime(reservation.scheduled_end)) + '</p></div><div><strong>状態</strong><p>' +
+        badge(reservation.status) + '</p></div><div><strong>備考</strong><p>' +
+        esc(reservation.notes || '—') + '</p></div></div>' +
+        '<div class="form-actions"><button class="button secondary" type="button" data-action="close-modal">閉じる</button></div>');
+    }
+
+    async function renderVehicles() {
+      const vehicles = await runApi('apiListVehicles', {
+        query: state.vehicleQuery || '',
+        includeDeleted: state.user.role === 'MANAGER' || state.user.role === 'ADMIN'
+      });
+      const rows = vehicles.map(function (vehicle) {
+        let actions = '';
+        if (state.user.role !== 'STAFF' && state.user.role !== 'REVIEW' &&
+            vehicle.status !== 'DELETED') {
+          actions = '<button class="button secondary small" data-action="vehicle-edit" data-id="' +
+            esc(vehicle.vehicle_id) + '">編集</button> ';
+          if (vehicle.status === 'ACTIVE') {
+            actions += '<button class="button secondary small" data-action="vehicle-status" data-status="STOPPED" data-id="' +
+              esc(vehicle.vehicle_id) + '">利用停止</button> ';
+          } else {
+            actions += '<button class="button secondary small" data-action="vehicle-status" data-status="ACTIVE" data-id="' +
+              esc(vehicle.vehicle_id) + '">利用再開</button> ';
+          }
+          actions += '<button class="button danger small" data-action="vehicle-delete" data-id="' +
+            esc(vehicle.vehicle_id) + '">削除</button>';
+        }
+        return '<tr><td>' + esc(vehicle.plate_number) + '</td><td>' +
+          esc(vehicle.vehicle_name) + '</td><td>' + esc(vehicle.vehicle_type) +
+          '</td><td>' + badge(vehicle.status) + '</td><td>' +
+          esc(fmtDate(vehicle.inspection_date)) + '</td><td class="actions">' +
+          (actions || '—') + '</td></tr>';
+      }).join('') || emptyRow(6, '車両が登録されていません。');
+      const addButton = ['STAFF', 'REVIEW'].indexOf(state.user.role) !== -1 ? '' :
+        '<button class="button" data-action="vehicle-new">車両を追加</button>';
+      return heading('車両管理', '車両はいつでも追加でき、停止・整備状態を管理できます。', addButton) +
+        '<form class="card toolbar" data-form="vehicle-filter"><div class="field grow"><label for="vehicle-query">検索</label><input id="vehicle-query" name="query" type="search" value="' +
+        esc(state.vehicleQuery || '') + '" placeholder="車名・登録番号・車両区分"></div><button class="button secondary" type="submit">検索</button></form>' +
+        '<div class="card table-wrap mobile-cards"><table><thead><tr><th>登録番号</th><th>車名</th><th>車両区分</th><th>状態</th><th>車検期限</th><th>操作</th></tr></thead><tbody>' +
+        rows + '</tbody></table></div>';
+    }
+
+    async function renderMaintenance() {
+      const items = await runApi('apiListMaintenance', {});
+      const rows = items.map(function (item) {
+        let actions = '';
+        if (state.user.role !== 'STAFF' && state.user.role !== 'REVIEW') {
+          if (item.status === 'SCHEDULED') {
+            actions += '<button class="button secondary small" data-action="maintenance-edit" data-id="' +
+              esc(item.maintenance_id) + '">編集</button> <button class="button small" data-action="maintenance-start" data-id="' +
+              esc(item.maintenance_id) + '">開始</button> <button class="button secondary small" data-action="maintenance-cancel" data-id="' +
+              esc(item.maintenance_id) + '">取消</button>';
+          } else if (item.status === 'IN_PROGRESS') {
+            actions += '<button class="button small" data-action="maintenance-complete" data-id="' +
+              esc(item.maintenance_id) + '">完了</button>';
+          }
+        }
+        return '<tr><td>' + esc(item.vehicle ? item.vehicle.plate_number : item.vehicle_id) +
+          '</td><td>' + esc(item.title) + '</td><td>' +
+          esc(fmtDateTime(item.start_at)) + '</td><td>' +
+          esc(fmtDateTime(item.end_at)) + '</td><td>' + badge(item.status) +
+          '</td><td class="actions">' + (actions || '—') + '</td></tr>';
+      }).join('') || emptyRow(6, '整備予定はありません。');
+      const addButton = ['STAFF', 'REVIEW'].indexOf(state.user.role) !== -1 ? '' :
+        '<button class="button" data-action="maintenance-new">整備を登録</button>';
+      return heading('整備管理', '整備期間は空き検索・予約登録の対象外として扱われます。', addButton) +
+        '<div class="card table-wrap mobile-cards"><table><thead><tr><th>車両</th><th>内容</th><th>開始</th><th>終了</th><th>状態</th><th>操作</th></tr></thead><tbody>' +
+        rows + '</tbody></table></div>';
+    }
+
+    async function renderReports() {
+      const isAdmin = state.user.role === 'ADMIN';
+      return heading('帳票・設定', 'PDFは設定されたDriveフォルダーへ保存されます。') +
+        '<div class="grid two"><article class="card"><h3>PDF帳票</h3><form class="form-grid" data-form="report">' +
+        '<div class="field wide"><label for="report-type">帳票種別</label><select id="report-type" name="report_type">' +
+        '<option value="VEHICLE_INVENTORY">車両一覧</option><option value="RESERVATION_HISTORY">予約・貸出履歴</option><option value="LENDING_FORM">貸出確認書</option></select></div>' +
+        formField('予約ID（貸出確認書の場合）', 'reservation_id', '', 'text', false, 'placeholder="予約一覧の操作からも作成できます"') +
+        formField('開始日時（履歴用）', 'startAt', '', 'datetime-local', false, '') +
+        formField('終了日時（履歴用）', 'endAt', '', 'datetime-local', false, '') +
+        '<div class="wide form-actions"><button class="button" type="submit">PDFを作成</button></div></form>' +
+        '<p class="muted">貸出確認書は予約一覧の「貸出PDF」から作成できます。</p></article>' +
+        (isAdmin
+          ? '<article class="card"><h3>PDF保存先</h3><p class="muted">共有設定済みのGoogle DriveフォルダーIDを指定してください。</p><form class="form-grid" data-form="pdf-folder">' +
+            formField('DriveフォルダーID', 'folder_id', '', 'text', true, 'autocomplete="off"') +
+            '<div class="wide form-actions"><button class="button" type="submit">保存先を設定</button></div></form></article>'
+          : '<article class="card"><h3>管理者向け設定</h3><p class="muted">Drive保存先の変更は管理者が行います。</p></article>') +
+        '</div>';
+    }
+
+    async function renderUsers() {
+      const users = await runApi('apiListUsers');
+      const rows = users.map(function (user) {
+        return '<tr><td>' + esc(user.staff_name) + '</td><td>' + esc(user.email) +
+          '</td><td>' + esc(user.role) + '</td><td>' + badge(user.status) +
+          '</td><td><button class="button secondary small" data-action="user-edit" data-id="' +
+          esc(user.staff_id) + '">編集</button></td></tr>';
+      }).join('') || emptyRow(5, 'スタッフがいません。');
+      return heading('スタッフ管理', 'Googleアカウントのメールアドレスとロールを管理します。',
+        '<button class="button" data-action="user-new">スタッフを追加</button>') +
+        '<div class="card table-wrap mobile-cards"><table><thead><tr><th>氏名</th><th>メール</th><th>ロール</th><th>状態</th><th>操作</th></tr></thead><tbody>' +
+        rows + '</tbody></table></div>';
+    }
+
+    async function showReservationForm(vehicleId, startInput, endInput, existing) {
+      const reservation = existing || {};
+      const defaultStart = startInput || jstDateTimeInput(new Date());
+      const defaultEnd = endInput || jstDateTimeInput(new Date(Date.now() + 86400000));
+      let vehicleField;
+      if (vehicleId || reservation.vehicle_id) {
+        vehicleField = '<input type="hidden" name="vehicle_id" value="' +
+          esc(vehicleId || reservation.vehicle_id) + '">';
+      } else {
+        const vehicles = await runApi('apiListVehicles', {});
+        const options = vehicles.filter(function (vehicle) {
+          return vehicle.status === 'ACTIVE';
+        }).map(function (vehicle) {
+          return '<option value="' + esc(vehicle.vehicle_id) + '">' +
+            esc(vehicle.plate_number + ' ・ ' + vehicle.vehicle_name) + '</option>';
+        }).join('');
+        vehicleField = '<div class="field wide"><label for="f-reservation_vehicle">車両 *</label>' +
+          '<select id="f-reservation_vehicle" name="vehicle_id" required>' +
+          '<option value="">車両を選択</option>' + options + '</select></div>';
+      }
+      const fields =
+        '<form class="form-grid" data-form="reservation-save" data-id="' + esc(reservation.reservation_id || '') + '">' +
+        vehicleField +
+        formField('顧客番号', 'customer_number', reservation.customer_number, 'text', true, 'maxlength="80"') +
+        formField('顧客名', 'customer_name', reservation.customer_name, 'text', true, 'maxlength="120"') +
+        formField('予定貸出日時', 'scheduled_start', reservation.scheduled_start ? jstDateTimeInput(new Date(reservation.scheduled_start)) : defaultStart, 'datetime-local', true, '') +
+        formField('予定返却日時', 'scheduled_end', reservation.scheduled_end ? jstDateTimeInput(new Date(reservation.scheduled_end)) : defaultEnd, 'datetime-local', true, '') +
+        formField('備考', 'notes', reservation.notes, 'textarea', false, 'maxlength="1000" class="wide"') +
+        '<div class="wide form-actions"><button class="button secondary" type="button" data-action="close-modal">戻る</button><button class="button" type="submit">保存</button></div></form>';
+      modal(reservation.reservation_id ? '予約を編集' : '予約を登録', fields);
+    }
+
+    async function openVehicleForm(vehicle) {
+      const item = vehicle || {};
+      const vehicleTypes = [
+        '軽自動車', 'コンパクトカー', 'セダン', 'ハッチバック', 'ワゴン',
+        'ミニバン', 'SUV', '商用車', 'その他'
+      ];
+      const currentVehicleType = String(item.vehicle_type || '');
+      const vehicleTypeOptions = currentVehicleType &&
+        vehicleTypes.indexOf(currentVehicleType) === -1
+        ? [currentVehicleType].concat(vehicleTypes)
+        : vehicleTypes;
+      const vehicleTypeField =
+        '<div class="field"><label for="f-vehicle_type">車両区分</label>' +
+        '<select id="f-vehicle_type" name="vehicle_type">' +
+        '<option value=""' + (currentVehicleType ? '' : ' selected') +
+        '>未選択</option>' +
+        vehicleTypeOptions.map(function (type) {
+          return '<option value="' + esc(type) + '"' +
+            (type === currentVehicleType ? ' selected' : '') + '>' +
+            esc(type) + '</option>';
+        }).join('') + '</select></div>';
+      const fields = '<form class="form-grid" data-form="vehicle-save" data-id="' + esc(item.vehicle_id || '') + '">' +
+        formField('登録番号', 'plate_number', item.plate_number, 'text', true, 'maxlength="80"') +
+        formField('車名', 'vehicle_name', item.vehicle_name, 'text', true, 'maxlength="120"') +
+        vehicleTypeField +
+        formField('メーカー', 'maker', item.maker, 'text', false, 'maxlength="80"') +
+        formField('型式', 'model', item.model, 'text', false, 'maxlength="80"') +
+        formField('色', 'color', item.color, 'text', false, 'maxlength="40"') +
+        formField('車検期限', 'inspection_date', String(item.inspection_date || '').slice(0, 10), 'date', false, '') +
+        formField('備考', 'notes', item.notes, 'textarea', false, 'maxlength="1000"') +
+        '<div class="wide form-actions"><button class="button secondary" type="button" data-action="close-modal">戻る</button><button class="button" type="submit">保存</button></div></form>';
+      modal(item.vehicle_id ? '車両情報を編集' : '車両を追加', fields);
+    }
+
+    async function openMaintenanceForm(existing) {
+      const item = existing || {};
+      const vehicles = await runApi('apiListVehicles', {});
+      const options = vehicles.filter(function (vehicle) {
+        return ['DELETED'].indexOf(vehicle.status) === -1;
+      }).map(function (vehicle) {
+        return '<option value="' + esc(vehicle.vehicle_id) + '"' +
+          (item.vehicle_id === vehicle.vehicle_id ? ' selected' : '') + '>' +
+          esc(vehicle.plate_number + ' ・ ' + vehicle.vehicle_name) + '</option>';
+      }).join('');
+      const start = item.start_at
+        ? jstDateTimeInput(new Date(item.start_at))
+        : jstDateTimeInput(new Date());
+      const end = item.end_at
+        ? jstDateTimeInput(new Date(item.end_at))
+        : jstDateTimeInput(new Date(Date.now() + 60 * 60 * 1000));
+      modal(item.maintenance_id ? '整備予定を編集' : '整備を登録',
+        '<form class="form-grid" data-form="maintenance-save" data-id="' + esc(item.maintenance_id || '') + '">' +
+        '<div class="field"><label for="f-vehicle_id">車両 *</label><select id="f-vehicle_id" name="vehicle_id" required>' +
+        options + '</select></div>' +
+        formField('整備種別', 'maintenance_type', item.maintenance_type, 'text', true, 'maxlength="80"') +
+        formField('整備内容', 'title', item.title, 'text', true, 'maxlength="160"') +
+        formField('開始日時', 'start_at', start, 'datetime-local', true, '') +
+        formField('終了日時', 'end_at', end, 'datetime-local', true, '') +
+        formField('業者', 'vendor', item.vendor, 'text', false, 'maxlength="120"') +
+        formField('費用', 'cost', item.cost, 'number', false, 'min="0" step="1"') +
+        formField('備考', 'notes', item.notes, 'textarea', false, 'maxlength="1000"') +
+        '<div class="wide form-actions"><button class="button secondary" type="button" data-action="close-modal">戻る</button><button class="button" type="submit">保存</button></div></form>');
+    }
+
+    function openUserForm(user) {
+      const item = user || {};
+      modal(item.staff_id ? 'スタッフを編集' : 'スタッフを追加',
+        '<form class="form-grid" data-form="user-save" data-id="' + esc(item.staff_id || '') +
+        '" data-operation="' + (item.staff_id ? 'UPDATE' : 'CREATE') + '">' +
+        formField('氏名', 'staff_name', item.staff_name, 'text', true, 'maxlength="120"') +
+        formField('Googleアカウントのメール', 'email', item.email, 'email', true, 'maxlength="254"') +
+        '<div class="field"><label for="f-role">ロール</label><select id="f-role" name="role">' +
+        ['STAFF','MANAGER','ADMIN'].map(function (role) {
+          return '<option value="' + role + '"' + (item.role === role ? ' selected' : '') +
+            '>' + role + '</option>';
+        }).join('') + '</select></div><div class="field"><label for="f-status">状態</label><select id="f-status" name="status">' +
+        ['ACTIVE','DISABLED'].map(function (status) {
+          return '<option value="' + status + '"' + (item.status === status ? ' selected' : '') +
+            '>' + esc(statusLabel(status)) + '</option>';
+        }).join('') + '</select></div>' +
+        '<div class="wide form-actions"><button class="button secondary" type="button" data-action="close-modal">戻る</button><button class="button" type="submit">保存</button></div></form>');
+    }
+
+    function openStartRental(id) {
+      modal('貸出開始', '<form class="form-grid" data-form="rental-start" data-id="' + esc(id) + '">' +
+        formField('実貸出日時', 'actual_start', jstDateTimeInput(new Date()), 'datetime-local', true, '') +
+        formField('貸出時走行距離', 'mileage_start', '', 'number', false, 'min="0" step="0.1"') +
+        '<div class="wide form-actions"><button class="button secondary" type="button" data-action="close-modal">戻る</button><button class="button" type="submit">貸出を開始</button></div></form>');
+    }
+
+    function openReturnForm(id) {
+      modal('返却登録', '<form class="form-grid" data-form="rental-return" data-id="' + esc(id) + '">' +
+        formField('実返却日時', 'actual_end', jstDateTimeInput(new Date()), 'datetime-local', true, '') +
+        formField('返却時走行距離', 'mileage_end', '', 'number', false, 'min="0" step="0.1"') +
+        '<div class="field"><label for="f-return_condition">返却時の状態 *</label><select id="f-return_condition" name="return_condition" required>' +
+        '<option value="GOOD">問題なし</option><option value="DAMAGE">損傷あり</option><option value="MAINTENANCE_REQUIRED">整備が必要</option></select></div>' +
+        formField('申し送り', 'return_notes', '', 'textarea', false, 'maxlength="500"') +
+        '<div class="wide form-actions"><button class="button secondary" type="button" data-action="close-modal">戻る</button><button class="button" type="submit">返却を登録</button></div></form>');
+    }
+
+    async function handleAction(button) {
+      const action = button.dataset.action;
+      const id = button.dataset.id;
+      if (action === 'close-modal') {
+        const backdrop = button.closest('.modal-backdrop');
+        if (backdrop) backdrop.remove();
+      } else if (action === 'new-reservation') {
+        await showReservationForm(button.dataset.vehicle || '', button.dataset.start || '', button.dataset.end || '');
+      } else if (action === 'reservation-start') {
+        openStartRental(id);
+      } else if (action === 'reservation-edit') {
+        const reservations = await runApi('apiListReservations', {});
+        const reservation = reservations.filter(function (item) {
+          return item.reservation_id === id;
+        })[0];
+        if (reservation) {
+          await showReservationForm(
+            reservation.vehicle_id,
+            jstDateTimeInput(new Date(reservation.scheduled_start)),
+            jstDateTimeInput(new Date(reservation.scheduled_end)),
+            reservation
+          );
+        }
+      } else if (action === 'calendar-reservation') {
+        await showReservationDetails(id);
+      } else if (action === 'reservation-return') {
+        openReturnForm(id);
+      } else if (action === 'reservation-cancel') {
+        if (window.confirm('この予約を取り消しますか？')) {
+          await runApi('apiCancelReservation', { reservation_id: id });
+          notify('予約を取り消しました。');
+          await loadPage();
+        }
+      } else if (action === 'reservation-pdf') {
+        const result = await runApi('apiGeneratePdf', {
+          report_type: 'LENDING_FORM', reservation_id: id
+        });
+        window.open(result.url, '_blank', 'noopener');
+        notify('PDFをDriveに保存しました。');
+      } else if (action === 'vehicle-new') {
+        await openVehicleForm(null);
+      } else if (action === 'vehicle-edit') {
+        const vehicles = await runApi('apiListVehicles', { includeDeleted: true });
+        await openVehicleForm(vehicles.filter(function (v) { return v.vehicle_id === id; })[0]);
+      } else if (action === 'vehicle-status') {
+        const reason = button.dataset.status === 'STOPPED'
+          ? window.prompt('利用停止理由を入力してください。') : '';
+        if (button.dataset.status !== 'STOPPED' || reason !== null) {
+          await runApi('apiSetVehicleStatus', {
+            vehicle_id: id, status: button.dataset.status, reason: reason || ''
+          });
+          notify('車両状態を更新しました。');
+          await loadPage();
+        }
+      } else if (action === 'vehicle-delete') {
+        if (window.confirm('この車両を論理削除しますか？履歴は保持されます。')) {
+          await runApi('apiSetVehicleStatus', { vehicle_id: id, status: 'DELETED' });
+          notify('車両を削除しました。');
+          await loadPage();
+        }
+      } else if (action === 'maintenance-new') {
+        await openMaintenanceForm(null);
+      } else if (action === 'maintenance-edit') {
+        const items = await runApi('apiListMaintenance', {});
+        const item = items.filter(function (maintenance) {
+          return maintenance.maintenance_id === id;
+        })[0];
+        if (item) await openMaintenanceForm(item);
+      } else if (action === 'maintenance-start') {
+        await runApi('apiStartMaintenance', { maintenance_id: id });
+        notify('整備を開始しました。');
+        await loadPage();
+      } else if (action === 'maintenance-complete') {
+        if (window.confirm('この整備を完了にしますか？')) {
+          await runApi('apiCompleteMaintenance', { maintenance_id: id });
+          notify('整備を完了しました。');
+          await loadPage();
+        }
+      } else if (action === 'maintenance-cancel') {
+        if (window.confirm('この整備予定を取り消しますか？')) {
+          await runApi('apiCancelMaintenance', { maintenance_id: id });
+          notify('整備予定を取り消しました。');
+          await loadPage();
+        }
+      } else if (action === 'user-new') {
+        openUserForm(null);
+      } else if (action === 'user-edit') {
+        const users = await runApi('apiListUsers');
+        openUserForm(users.filter(function (user) { return user.staff_id === id; })[0]);
+      } else if (action === 'calendar-prev' || action === 'calendar-next') {
+        const current = new Date((state.calendarDate || jstDateKey(new Date().toISOString())) + 'T00:00:00Z');
+        const direction = action === 'calendar-prev' ? -1 : 1;
+        if (state.calendarMode === 'day') {
+          current.setUTCDate(current.getUTCDate() + direction);
+        } else if (state.calendarMode === 'week') {
+          current.setUTCDate(current.getUTCDate() + direction * 7);
+        } else {
+          current.setUTCDate(1);
+          current.setUTCMonth(current.getUTCMonth() + direction);
+        }
+        state.calendarDate = current.toISOString().slice(0, 10);
+        state.calendarMonth = monthKey(current);
+        await loadPage();
+      } else if (action === 'calendar-today') {
+        state.calendarDate = jstDateKey(new Date().toISOString());
+        state.calendarMonth = monthKey(new Date());
+        await loadPage();
+      } else if (action === 'calendar-mode') {
+        state.calendarMode = button.dataset.mode;
+        await loadPage();
+      }
+    }
+
+    async function handleSubmit(form) {
+      const data = Object.fromEntries(new FormData(form).entries());
+      const formType = form.dataset.form;
+      const submit = form.querySelector('button[type="submit"]');
+      if (submit) submit.disabled = true;
+      try {
+        if (formType === 'availability') {
+          state.searchStartDate = data.startDate;
+          state.searchStartTime = data.startTime;
+          state.searchEndDate = data.endDate;
+          state.searchEndTime = data.endTime;
+          state.availability = await runApi('apiSearchAvailability', {
+            startAt: jstIso(availabilityLocalDateTime(data.startDate, data.startTime, false)),
+            endAt: jstIso(availabilityLocalDateTime(data.endDate, data.endTime, true)),
+            query: data.query
+          });
+          await loadPage();
+        } else if (formType === 'reservation-filter') {
+          state.reservationQuery = data.query;
+          state.reservationStatus = data.status;
+          await loadPage();
+        } else if (formType === 'reservation-save') {
+          data.reservation_id = form.dataset.id || '';
+          data.scheduled_start = jstIso(data.scheduled_start);
+          data.scheduled_end = jstIso(data.scheduled_end);
+          if (data.reservation_id) {
+            await runApi('apiUpdateReservation', data);
+          } else {
+            await runApi('apiCreateReservation', data);
+          }
+          document.querySelector('.modal-backdrop')?.remove();
+          notify('予約を保存しました。');
+          state.page = 'reservations';
+          shell();
+          await loadPage();
+        } else if (formType === 'vehicle-filter') {
+          state.vehicleQuery = data.query;
+          await loadPage();
+        } else if (formType === 'vehicle-save') {
+          data.vehicle_id = form.dataset.id || '';
+          await runApi(data.vehicle_id ? 'apiUpdateVehicle' : 'apiCreateVehicle', data);
+          document.querySelector('.modal-backdrop')?.remove();
+          notify('車両情報を保存しました。');
+          await loadPage();
+        } else if (formType === 'maintenance-save') {
+          data.start_at = jstIso(data.start_at);
+          data.end_at = jstIso(data.end_at);
+          data.maintenance_id = form.dataset.id || '';
+          await runApi(data.maintenance_id ? 'apiUpdateMaintenance' : 'apiCreateMaintenance', data);
+          document.querySelector('.modal-backdrop')?.remove();
+          notify('整備を登録しました。');
+          await loadPage();
+        } else if (formType === 'rental-start') {
+          data.reservation_id = form.dataset.id;
+          data.actual_start = jstIso(data.actual_start);
+          await runApi('apiStartRental', data);
+          document.querySelector('.modal-backdrop')?.remove();
+          notify('貸出を開始しました。');
+          await loadPage();
+        } else if (formType === 'rental-return') {
+          data.reservation_id = form.dataset.id;
+          data.actual_end = jstIso(data.actual_end);
+          const result = await runApi('apiReturnVehicle', data);
+          document.querySelector('.modal-backdrop')?.remove();
+          notify(result.conflictWarning
+            ? '返却を記録しました。後続の予約・整備と重複するため調整が必要です。'
+            : '返却を記録しました。');
+          await loadPage();
+        } else if (formType === 'report') {
+          if (data.startAt) data.startAt = jstIso(data.startAt);
+          if (data.endAt) data.endAt = jstIso(data.endAt);
+          const result = await runApi('apiGeneratePdf', data);
+          window.open(result.url, '_blank', 'noopener');
+          notify('PDFをDriveに保存しました。');
+        } else if (formType === 'pdf-folder') {
+          await runApi('apiSetPdfFolder', data);
+          notify('PDF保存先を設定しました。');
+        } else if (formType === 'user-save') {
+          data.operation = form.dataset.operation;
+          data.staff_id = form.dataset.id || '';
+          await runApi('apiManageUser', data);
+          document.querySelector('.modal-backdrop')?.remove();
+          notify('スタッフ情報を保存しました。');
+          await loadPage();
+        }
+      } catch (error) {
+        notify(error.message, 'error');
+      } finally {
+        if (submit) submit.disabled = false;
+      }
+    }
+
+    document.addEventListener('change', function (event) {
+      const pageSelect = event.target.closest('[data-page-select]');
+      if (pageSelect) {
+        state.page = pageSelect.value;
+        shell();
+        loadPage();
+      }
+    });
+
+    document.addEventListener('click', function (event) {
+      const pageButton = event.target.closest('[data-page]');
+      if (pageButton) {
+        state.page = pageButton.dataset.page;
+        shell();
+        loadPage();
+        return;
+      }
+      const actionButton = event.target.closest('[data-action]');
+      if (actionButton) {
+        handleAction(actionButton).catch(function (error) {
+          notify(error.message, 'error');
+        });
+      }
+    });
+
+    document.addEventListener('submit', function (event) {
+      const form = event.target.closest('form[data-form]');
+      if (form) {
+        event.preventDefault();
+        handleSubmit(form);
+      }
+    });
+
+    document.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape') {
+        document.querySelector('.modal-backdrop')?.remove();
+      }
+    });
+
+    runApi('apiGetAppContext').then(function (context) {
+      state.user = context.user;
+      shell();
+      loadPage();
+    }).catch(function (error) {
+      document.getElementById('app').innerHTML =
+        '<main class="content"><section class="card"><h1>LVMSへアクセスできません</h1>' +
+        '<div class="notice error">' + esc(error.message) + '</div>' +
+        '<p class="muted">スタッフ登録とGoogleアカウントの認証設定を確認してください。初期管理者が未登録の場合は、承認済み管理者メールをスクリプトプロパティに設定してから、Apps Scriptエディタで一度だけ <code>bootstrapLvmsFirstAdmin</code> を実行します。</p></section></main>';
+    });
+  })();
+</script>
