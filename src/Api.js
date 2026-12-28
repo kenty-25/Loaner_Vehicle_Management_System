@@ -1,15 +1,16 @@
-function apiCall_(minimumRole, handler, successMessage, allowPublicReviewRead) {
+function apiCall_(minimumRole, handler, successMessage) {
   try {
-    assertLvms_(
-      !LVMS_PUBLIC_REVIEW_MODE || allowPublicReviewRead === true,
-      'REVIEW_READ_ONLY',
-      'レビュー用の閲覧専用モードではこの操作を利用できません。'
-    );
-    const publicReviewRead = LVMS_PUBLIC_REVIEW_MODE && allowPublicReviewRead === true;
-    const actor = publicReviewRead
-      ? { staffId: '', email: '', name: 'レビュー閲覧者', role: 'REVIEW' }
+    const publicTestMode = LVMS_PUBLIC_TEST_MODE === true;
+    const actor = publicTestMode
+      ? {
+        staffId: 'PUBLIC_TEST',
+        email: '',
+        name: '匿名テスト利用者',
+        role: 'ADMIN',
+        accessMode: 'PUBLIC_TEST'
+      }
       : resolveCurrentUser_();
-    if (!publicReviewRead) {
+    if (!publicTestMode) {
       assertAllowedRole_(actor, minimumRole);
     }
     const data = handler(actor);
@@ -40,13 +41,13 @@ function apiGetAppContext() {
       user: actor,
       counts: dashboardData_().counts
     };
-  }, null, true);
+  });
 }
 
 function apiGetDashboardData() {
   return apiCall_('STAFF', function () {
     return dashboardData_();
-  }, null, true);
+  });
 }
 
 function apiListVehicles(filter) {
@@ -56,7 +57,7 @@ function apiListVehicles(filter) {
       assertAllowedRole_(actor, 'MANAGER');
     }
     return listVehicles_(options);
-  }, null, true);
+  });
 }
 
 function apiCreateVehicle(data) {
@@ -80,13 +81,13 @@ function apiSetVehicleStatus(data) {
 function apiSearchAvailability(data) {
   return apiCall_('STAFF', function () {
     return searchAvailability_(data);
-  }, null, true);
+  });
 }
 
 function apiListReservations(filter) {
   return apiCall_('STAFF', function () {
     return listReservations_(filter || {});
-  }, null, true);
+  });
 }
 
 function apiGetReservation(data) {
@@ -108,7 +109,7 @@ function apiGetReservation(data) {
       vehicle_name: vehicle.vehicle_name
     } : null;
     return toClientRecord_(result);
-  }, null, true);
+  });
 }
 
 function apiCreateReservation(data) {
@@ -144,7 +145,7 @@ function apiReturnVehicle(data) {
 function apiListMaintenance(filter) {
   return apiCall_('STAFF', function () {
     return listMaintenance_(filter || {});
-  }, null, true);
+  });
 }
 
 function apiCreateMaintenance(data) {

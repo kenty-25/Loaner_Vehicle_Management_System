@@ -176,9 +176,13 @@
         '</nav></aside><main class="main"><header class="topbar"><h1>' +
         esc(pageTitles[state.page] || 'LVMS') + '</h1><div class="user-badge">' +
         esc(user.role === 'REVIEW' ? 'レビュー閲覧者' : (user.name || user.email || '')) +
-        ' ・ ' + esc(user.role === 'REVIEW' ? '閲覧専用' : (user.role || '')) +
+        ' ・ ' + esc(user.accessMode === 'PUBLIC_TEST'
+          ? '全機能公開中'
+          : user.role === 'REVIEW' ? '閲覧専用' : (user.role || '')) +
         '</div></header><section class="content">' +
-        (user.role === 'REVIEW'
+        (user.accessMode === 'PUBLIC_TEST'
+        ? '<div class="notice error">認証なしのテスト公開モードです。URLを知る全員が予約・貸出・返却・車両・整備・スタッフ管理・PDF出力を利用できます。テストデータのみで使用してください。</div>'
+        : user.role === 'REVIEW'
           ? '<div class="notice">レビュー用の閲覧専用モードです。テストデータを表示しています。変更操作とPDF出力はできません。</div>'
           : '') +
         '<div id="page-content"><div class="page-loading">読み込み中…</div></div></section></main></div>';
@@ -264,6 +268,7 @@
             '<button class="button small" data-action="reservation-return" data-id="' +
             esc(item.reservation_id) + '">返却登録</button>') + '</td></tr>';
       }).join('') || emptyRow(4, '遅延中の貸出はありません。');
+      const calendar = await renderCalendar();
       return heading('今日の状況', '貸出・返却と車両の稼働状況を確認できます。') +
         '<div class="grid stats">' +
         stat('登録車両', counts.vehicles || 0, '稼働対象') +
@@ -271,7 +276,8 @@
         stat('貸出中', counts.rentals || 0, '未返却') +
         stat('本日の予約', counts.todayReservations || 0, '貸出・返却') +
         stat('返却遅延', counts.overdueRentals || 0, '要確認') +
-        '</div><div class="grid two"><article class="card"><h3>本日の予約</h3><div class="table-wrap mobile-cards"><table><thead><tr><th>予定</th><th>顧客</th><th>登録番号</th><th>状態</th></tr></thead><tbody>' +
+        '</div><article class="card dashboard-calendar">' + calendar +
+        '</article><div class="grid two"><article class="card"><h3>本日の予約</h3><div class="table-wrap mobile-cards"><table><thead><tr><th>予定</th><th>顧客</th><th>登録番号</th><th>状態</th></tr></thead><tbody>' +
         rows + '</tbody></table></div></article><article class="card"><h3>返却遅延</h3><div class="table-wrap mobile-cards"><table><thead><tr><th>顧客</th><th>予定返却</th><th>状態</th><th>操作</th></tr></thead><tbody>' +
         overdue + '</tbody></table></div></article></div>';
     }
@@ -366,6 +372,157 @@
       return parts.year + '-' + parts.month;
     }
 
+    function calendarReservationWindow(item) {
+      const usesActualStart = ['RENTED', 'RETURNED'].indexOf(item.status) !== -1 &&
+        item.actual_start;
+      return {
+        start: new Date(usesActualStart
+          ? item.actual_start : item.scheduled_start).getTime(),
+        end: item.status === 'RENTED' && !item.actual_end
+          ? Number.POSITIVE_INFINITY : new Date(item.status === 'RENTED'
+            || item.status === 'RETURNED'
+            ? item.actual_end : item.scheduled_end).getTime()
+      };
+    }
+
+    function calendarClock(value) {
+      return new Intl.DateTimeFormat('ja-JP', {
+        timeZone: 'Asia/Tokyo', hour: '2-digit', minute: '2-digit',
+        hourCycle: 'h23'
+      }).format(new Date(value));
+    }
+
+    function renderCalendarDayTimeline(key, reservations, maintenance, todayKey) {
+      const dayStart = Date.UTC(
+        Number(key.slice(0, 4)), Number(key.slice(5, 7)) - 1,
+        Number(key.slice(8, 10)), -9
+      );
+      const dayEnd = dayStart + 86400000;
+      const events = [];
+      reservations.forEach(function (item) {
+        const window = calendarReservationWindow(item);
+        if (!Number.isFinite(window.start) || Number.isNaN(window.end) ||
+            window.start >= dayEnd || window.end <= dayStart) return;
+        const start = Math.max(dayStart, window.start);
+        const end = Math.min(dayEnd, window.end);
+        events.push({
+          startMinute: (start - dayStart) / 60000,
+          endMinute: (end - dayStart) / 60000,
+          label: calendarReservationLabel(item),
+          reservationId: item.reservation_id
+        });
+      });
+      maintenance.forEach(function (item) {
+        const startValue = new Date(item.start_at).getTime();
+        const endValue = new Date(item.end_at).getTime();
+        if (!Number.isFinite(startValue) || !Number.isFinite(endValue) ||
+            startValue >= dayEnd || endValue <= dayStart) return;
+        const start = Math.max(dayStart, startValue);
+        const end = Math.min(dayEnd, endValue);
+        events.push({
+          startMinute: (start - dayStart) / 60000,
+          endMinute: (end - dayStart) / 60000,
+          label: ((item.vehicle && item.vehicle.plate_number) || '車両') + ' 整備',
+          maintenance: true
+        });
+      });
+      events.sort(function (left, right) {
+        return left.startMinute - right.startMinute ||
+          left.endMinute - right.endMinute;
+      });
+
+      let overlapGroup = [];
+      let groupEnd = -1;
+      function assignOverlapGroup() {
+        const laneEnds = [];
+        overlapGroup.forEach(function (event) {
+          let lane = laneEnds.findIndex(function (endMinute) {
+            return endMinute <= event.startMinute;
+          });
+          if (lane === -1) {
+            lane = laneEnds.length;
+            laneEnds.push(event.endMinute);
+          } else {
+            laneEnds[lane] = event.endMinute;
+          }
+          event.lane = lane;
+        });
+        overlapGroup.forEach(function (event) {
+          event.laneCount = laneEnds.length;
+        });
+        overlapGroup = [];
+        groupEnd = -1;
+      }
+
+      events.forEach(function (event) {
+        if (overlapGroup.length && event.startMinute >= groupEnd) {
+          assignOverlapGroup();
+        }
+        overlapGroup.push(event);
+        groupEnd = Math.max(groupEnd, event.endMinute);
+      });
+      if (overlapGroup.length) assignOverlapGroup();
+
+      const hourHeight = 56;
+      const eventMarkup = events.map(function (event) {
+        const startLabel = event.startMinute === 0
+          ? '00:00' : calendarClock(dayStart + event.startMinute * 60000);
+        const endLabel = event.endMinute === 1440
+          ? '24:00' : calendarClock(dayStart + event.endMinute * 60000);
+        const timeLabel = startLabel + '–' + endLabel;
+        const top = event.startMinute / 60 * hourHeight;
+        const height = Math.max(
+          24, (event.endMinute - event.startMinute) / 60 * hourHeight
+        );
+        const laneWidth = 100 / event.laneCount;
+        const style = 'top:' + top + 'px;height:' + height +
+          'px;left:calc(' + laneWidth * event.lane + '% + 2px);width:calc(' +
+          laneWidth + '% - 4px)';
+        const className = 'calendar-timed-event' +
+          (event.maintenance ? ' maintenance' : '');
+        const content = '<span class="calendar-timed-event-time">' +
+          esc(timeLabel) + '</span><span class="calendar-timed-event-label">' +
+          esc(event.label) + '</span>';
+        if (event.reservationId) {
+          return '<button type="button" class="' + className +
+            '" style="' + style + '" data-action="calendar-reservation" data-id="' +
+            esc(event.reservationId) + '" aria-label="' +
+            esc(timeLabel + ' ' + event.label) + '">' + content + '</button>';
+        }
+        return '<div class="' + className + '" style="' + style +
+          '" role="note" aria-label="' + esc(timeLabel + ' ' + event.label) +
+          '">' + content + '</div>';
+      }).join('');
+      const date = new Date(key + 'T00:00:00Z');
+      const weekday = new Intl.DateTimeFormat('ja-JP', {
+        weekday: 'short', timeZone: 'UTC'
+      }).format(date);
+      const weekendClass = date.getUTCDay() === 6
+        ? ' saturday'
+        : date.getUTCDay() === 0 ? ' sunday' : '';
+      const dateLabel = Number(key.slice(8, 10)) + '日 (' + weekday + ')' +
+        (key === todayKey ? ' ・ 今日' : '');
+      const hourLabels = [];
+      const hourLines = [];
+      for (let hour = 0; hour < 24; hour += 1) {
+        const label = String(hour).padStart(2, '0') + ':00';
+        hourLabels.push('<div class="calendar-time-label">' +
+          esc(label) + '</div>');
+        hourLines.push('<div class="calendar-hour-slot"></div>');
+      }
+      return '<section class="calendar-day-view" aria-label="' +
+        esc(fmtDate(key) + 'の時間別予定') + '">' +
+        '<div class="calendar-day-view-header"><div aria-hidden="true"></div>' +
+        '<div class="calendar-day-title' + weekendClass + '">' +
+        esc(dateLabel) + '</div></div>' +
+        '<div class="calendar-day-view-body" aria-label="時間別の予約・整備">' +
+        '<div class="calendar-time-axis" aria-hidden="true">' +
+        hourLabels.join('') + '</div><div class="calendar-day-track">' +
+        '<div class="calendar-hour-lines" aria-hidden="true">' +
+        hourLines.join('') + '</div><div class="calendar-day-events">' +
+        eventMarkup + '</div></div></div></section>';
+    }
+
     async function renderCalendar() {
       const mode = state.calendarMode || 'month';
       state.calendarMode = mode;
@@ -376,25 +533,21 @@
       state.calendarMonth = month;
       let start;
       let count;
-      let columns;
       if (mode === 'month') {
         const first = new Date(month + '-01T00:00:00Z');
         start = new Date(Date.UTC(
           first.getUTCFullYear(), first.getUTCMonth(), 1 - first.getUTCDay()
         ));
         count = 42;
-        columns = 7;
       } else if (mode === 'week') {
         start = new Date(Date.UTC(
           anchor.getUTCFullYear(), anchor.getUTCMonth(),
           anchor.getUTCDate() - anchor.getUTCDay()
         ));
         count = 7;
-        columns = 7;
       } else {
         start = anchor;
         count = 1;
-        columns = 1;
       }
       const end = new Date(start.getTime() + count * 86400000);
       const startKey = start.toISOString().slice(0, 10);
@@ -415,16 +568,15 @@
           Number(key.slice(8, 10)), -9
         );
         const dayEnd = dayStart + 86400000;
+        if (mode === 'day') {
+          cells.push(renderCalendarDayTimeline(
+            key, reservations, maintenance, todayKey
+          ));
+          continue;
+        }
         const events = reservations.filter(function (item) {
-          const usesActualStart = ['RENTED', 'RETURNED'].indexOf(item.status) !== -1 &&
-            item.actual_start;
-          const eventStart = new Date(usesActualStart
-            ? item.actual_start : item.scheduled_start).getTime();
-          const eventEnd = item.status === 'RENTED' && !item.actual_end
-            ? Number.POSITIVE_INFINITY : new Date(item.status === 'RENTED'
-              || item.status === 'RETURNED'
-              ? item.actual_end : item.scheduled_end).getTime();
-          return eventStart < dayEnd && eventEnd > dayStart;
+          const window = calendarReservationWindow(item);
+          return window.start < dayEnd && window.end > dayStart;
         }).map(function (item) {
           const label = calendarReservationLabel(item);
           return '<button type="button" class="calendar-event" data-action="calendar-reservation" data-id="' +
@@ -456,6 +608,9 @@
         : mode === 'week'
           ? fmtDate(startKey) + ' ～ ' + fmtDate(new Date(end.getTime() - 86400000).toISOString().slice(0, 10))
           : fmtDate(startKey);
+      const calendarBody = mode === 'day'
+        ? cells.join('')
+        : '<div class="calendar-grid" role="grid">' + cells.join('') + '</div>';
       return heading('予約カレンダー', '予約・貸出・整備を日・週・月単位で確認できます。') +
         '<div class="calendar-controls"><button class="button secondary small" data-action="calendar-prev">前へ</button><strong>' +
         esc(periodTitle) +
@@ -466,8 +621,7 @@
             'small" data-action="calendar-mode" data-mode="' + view + '">' +
             ({ day: '日', week: '週', month: '月' })[view] + '</button>';
         }).join('') + '</div>' +
-        '<div class="calendar-grid' + (columns === 1 ? ' single-day' : '') + '" role="grid">' +
-        cells.join('') + '</div>';
+        calendarBody;
     }
 
     async function showReservationDetails(reservationId) {

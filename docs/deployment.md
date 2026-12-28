@@ -4,13 +4,13 @@
 
 指定されたApps Scriptプロジェクトに`src/`のGAS・HtmlServiceソースをclaspで同期する構成である。スクリプトプロパティ`LVMS_SPREADSHEET_ID`は設定済み。Webアプリは既存デプロイID `AKfycbzedUgojvWwCnWCkBoFOviFVbnLa4AWzV3UcvA0D5K4xrCYga2Bx5sgr9iMFWGd6AYR`で公開し、URLを維持して更新する。
 
-プロジェクトのタイムゾーンは`Asia/Tokyo`、V8ランタイムと未捕捉例外のCloudログ記録は有効である。現在はレビュー用に`LVMS_PUBLIC_REVIEW_MODE`を有効にし、`src/appsscript.json`で匿名アクセスを許可している。公開アクセスが可能なAPIはダッシュボード・空き検索・予約・車両・整備の参照に限定し、書き込み、スタッフ情報、PDF生成はサーバー側で認証必須のままとする。レビュー終了後は`src/Auth.js`のフラグを`false`に戻し、`webapp.access`を`ANYONE`に戻して同じ既存デプロイIDを更新する。
+プロジェクトのタイムゾーンは`Asia/Tokyo`、V8ランタイムと未捕捉例外のCloudログ記録は有効である。現在は一時的に`LVMS_PUBLIC_TEST_MODE`を有効にし、`src/appsscript.json`で匿名アクセスを許可している。このモードでは予約・貸出・返却・車両・整備・スタッフ管理・PDF生成を含む全APIが認証なしで実行され、Apps Script実行者の権限でSpreadsheetやDriveを変更できる。公開URLを知る全員がデータを書き換えられるため、テストデータ専用とし、実データを入れない。テスト終了時は`src/Auth.js`のフラグを`false`に戻し、`webapp.access`を`ANYONE`に戻して同じ既存デプロイIDを更新する。
 
 `src/appsscript.json`の`webapp`設定と、Apps Scriptの「デプロイを管理」で対象IDがWebアプリであることを維持・確認する。この設定がない状態でclaspから既存IDを更新すると、デプロイがライブラリ扱いになりWebアプリURLが利用できなくなる。
 
 ## 前提決定ゲート
 
-通常運用では`Session.getActiveUser().getEmail()`を取得し、`Users`シート上のACTIVEアカウントと照合する。メールが取得できない・スタッフ登録がない・複数一致する場合はfail-closedで拒否する。クライアント指定のスタッフID・ロールは認証根拠にしない。レビュー時も、匿名アクセスが可能なのは明示した読み取りAPIだけであり、書き込みAPIの認証を外さない。
+通常運用では`Session.getActiveUser().getEmail()`を取得し、`Users`シート上のACTIVEアカウントと照合する。メールが取得できない・スタッフ登録がない・複数一致する場合はfail-closedで拒否する。クライアント指定のスタッフID・ロールは認証根拠にしない。例外は明示的に有効化した`LVMS_PUBLIC_TEST_MODE`のみで、この状態では全APIの認証・ロール確認を迂回するため、本番利用では必ず無効にする。
 
 本番デプロイ前に、以下を文書化し、テストアカウントで確認する。
 

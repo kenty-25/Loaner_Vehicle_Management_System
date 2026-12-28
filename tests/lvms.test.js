@@ -232,7 +232,7 @@ function createSetupContext() {
   return { context, sheets, reservationData };
 }
 
-function createClientHelperContext(helperNames) {
+function createClientHelperContext(helperNames, apiResponses) {
   const html = fs.readFileSync(path.join(__dirname, '..', 'src', 'Client.html'), 'utf8');
   const match = html.match(/<script>([\s\S]*?)<\/script>/);
   assert.ok(match, 'Client script is available');
@@ -243,10 +243,19 @@ function createClientHelperContext(helperNames) {
   const script = match[1].replace(marker, `${assignments}\n${marker}`);
   assert.notEqual(script, match[1], 'Requested client helpers can be exposed for this test');
   const runner = {
-    withSuccessHandler() { return this; },
+    successHandler: null,
+    withSuccessHandler(handler) {
+      this.successHandler = handler;
+      return this;
+    },
     withFailureHandler() { return this; },
     apiGetAppContext() {}
   };
+  Object.entries(apiResponses || {}).forEach(([name, data]) => {
+    runner[name] = function () {
+      this.successHandler({ success: true, data });
+    };
+  });
   const context = {
     window: {},
     document: { addEventListener() {} },
@@ -331,6 +340,70 @@ test('calendar reservations show status followed by the customer name', () => {
   assert.equal(label({ status: 'RESERVED' }), '予約：名前未登録');
 });
 
+test('day calendar shows hour labels, event times, and separates overlapping events', async () => {
+  const helpers = createClientHelperContext(['renderCalendar', 'state'], {
+    apiListReservations: [
+      {
+        reservation_id: 'r1', status: 'RESERVED', customer_name: '予約A',
+        scheduled_start: '2026-03-01T10:30:00+09:00',
+        scheduled_end: '2026-03-01T11:30:00+09:00'
+      },
+      {
+        reservation_id: 'r2', status: 'RESERVED', customer_name: '予約B',
+        scheduled_start: '2026-03-01T10:45:00+09:00',
+        scheduled_end: '2026-03-01T12:00:00+09:00'
+      }
+    ],
+    apiListMaintenance: [{
+      start_at: '2026-03-01T13:15:00+09:00',
+      end_at: '2026-03-01T14:00:00+09:00',
+      vehicle: { plate_number: '品川500あ1234' }
+    }]
+  });
+  helpers.__test_state.calendarMode = 'day';
+  helpers.__test_state.calendarDate = '2026-03-01';
+  const html = await helpers.__test_renderCalendar();
+  assert.equal((html.match(/class="calendar-time-label"/g) || []).length, 24);
+  assert.doesNotMatch(html, /calendar-grid/);
+  assert.match(html, /10:30–11:30/);
+  assert.match(html, /10:45–12:00/);
+  assert.match(html, /13:15–14:00/);
+  assert.match(
+    html,
+    /top:588px;height:56px;left:calc\(0% \+ 2px\);width:calc\(50% - 4px\)/
+  );
+  assert.match(html, /data-action="calendar-reservation" data-id="r1"/);
+});
+
+test('day calendar clips overnight active rentals to the visible day', async () => {
+  const helpers = createClientHelperContext(['renderCalendar', 'state'], {
+    apiListReservations: [{
+      reservation_id: 'r1', status: 'RENTED', customer_name: '貸出中',
+      actual_start: '2026-02-28T22:00:00+09:00',
+      actual_end: '',
+      scheduled_start: '2026-02-28T22:00:00+09:00',
+      scheduled_end: '2026-03-01T01:00:00+09:00'
+    }],
+    apiListMaintenance: []
+  });
+  helpers.__test_state.calendarMode = 'day';
+  helpers.__test_state.calendarDate = '2026-03-01';
+  const html = await helpers.__test_renderCalendar();
+  assert.match(html, /00:00–24:00/);
+  assert.match(html, /top:0px;height:1344px/);
+});
+
+test('dashboard includes the shared reservation calendar', async () => {
+  const helpers = createClientHelperContext(['renderDashboard'], {
+    apiGetDashboardData: { counts: {}, todayReservations: [], overdueRentals: [] },
+    apiListReservations: [],
+    apiListMaintenance: []
+  });
+  const html = await helpers.__test_renderDashboard();
+  assert.match(html, /予約カレンダー/);
+  assert.match(html, /class="calendar-grid/);
+});
+
 test('API date input requires a valid timezone-qualified ISO timestamp', () => {
   const context = createLvmsContext();
   assert.throws(
@@ -377,33 +450,38 @@ test('authenticated account maps to the server-side staff role and enforces mini
   );
 });
 
-test('public review mode allows only the configured read-only APIs', () => {
+test('public test mode allows all APIs without Google identity', () => {
   const context = createLvmsContext();
-  context.LVMS_PUBLIC_REVIEW_MODE = true;
-  context.email = 'admin@example.com';
+  context.LVMS_PUBLIC_TEST_MODE = true;
+  context.email = '';
   context.dashboardData_ = () => ({ counts: { vehicles: 1 } });
   context.listReservations_ = () => [{ reservation_id: 'r-1' }];
+  context.createReservation_ = (actor) => ({ staff_id: actor.staffId });
+  context.listUsers_ = () => [{ staff_id: 's-1' }];
+  context.manageUser_ = (actor) => ({ actor_role: actor.role });
+  context.generatePdf_ = () => ({ url: 'https://example.test/report.pdf' });
 
   const appContext = context.apiGetAppContext();
   assert.equal(appContext.success, true);
-  assert.equal(appContext.data.user.role, 'REVIEW');
+  assert.equal(appContext.data.user.role, 'ADMIN');
+  assert.equal(appContext.data.user.accessMode, 'PUBLIC_TEST');
+  assert.equal(appContext.data.user.name, '匿名テスト利用者');
   assert.equal(context.apiListReservations({}).success, true);
 
   const createResult = context.apiCreateReservation({});
-  assert.equal(createResult.success, false);
-  assert.equal(createResult.error.code, 'REVIEW_READ_ONLY');
-  const usersResult = context.apiListUsers();
-  assert.equal(usersResult.success, false);
-  assert.equal(usersResult.error.code, 'REVIEW_READ_ONLY');
-  const pdfResult = context.apiGeneratePdf({});
-  assert.equal(pdfResult.success, false);
-  assert.equal(pdfResult.error.code, 'REVIEW_READ_ONLY');
+  assert.equal(createResult.success, true);
+  assert.equal(createResult.data.staff_id, 'PUBLIC_TEST');
+  assert.equal(context.apiListUsers().success, true);
+  assert.equal(context.apiManageUser({}).success, true);
+  assert.equal(context.apiGeneratePdf({ report_type: 'RESERVATION_HISTORY' }).success, true);
 
-  context.LVMS_PUBLIC_REVIEW_MODE = false;
-  context.email = '';
+  context.LVMS_PUBLIC_TEST_MODE = false;
   const disabledResult = context.apiGetAppContext();
   assert.equal(disabledResult.success, false);
   assert.equal(disabledResult.error.code, 'AUTHENTICATION_REQUIRED');
+  const disabledWrite = context.apiCreateReservation({});
+  assert.equal(disabledWrite.success, false);
+  assert.equal(disabledWrite.error.code, 'AUTHENTICATION_REQUIRED');
 });
 
 test('reservation creation rechecks conflicts under the script lock', () => {

@@ -1,4 +1,5 @@
-var LVMS_PUBLIC_REVIEW_MODE = true;
+// Temporary public access for isolated test data; disable before using any real data.
+var LVMS_PUBLIC_TEST_MODE = true;
 
 function resolveCurrentUser_() {
   const email = normalizeEmail_(Session.getActiveUser().getEmail());
